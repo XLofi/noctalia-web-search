@@ -1,4 +1,8 @@
 {
+  "launcher": {
+    "open": "Open {address}",
+    "search": "Search Google for “{query}”"
+  },
   "settings": {
     "links": {
       "label": "Websites",

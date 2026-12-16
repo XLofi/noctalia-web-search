@@ -55,127 +55,240 @@ local function recordUse(url)
     end
 end
 
-local function loadLinks()
-    local raw = noctalia.getConfig("links")
-    local links = {}
-    if type(raw) ~= "table" then
-        return links
+-- Keep the authority separate from the path: never send credentials, ports,
+-- search parameters or a URL supplied at the prompt to a favicon service.
+local function address(text)
+    if text:find("[%s%c\\]") then
+        return nil
+    end
+    local scheme, rest = text:match("^([%a]+)://(.+)$")
+    if scheme then
+        scheme = scheme:lower()
+        if scheme ~= "http" and scheme ~= "https" then
+            return nil
+        end
+    end
+    local authority, path = (rest or text):match("^([^/?#]+)(.*)$")
+    if not authority or authority:find("@", 1, true) then
+        return nil
     end
 
-    for _, line in ipairs(raw) do
-        local name, url = line:match("^([^|]+)|(.+)$")
-        if name ~= nil and url ~= nil then
-            name = trim(name)
-            url = trim(url)
-            if name ~= "" and url:match("^https?://") then
-                table.insert(links, { name = name, url = url })
+    local host, port = authority:match("^(.+)(:%d+)$")
+    if port then
+        local number = tonumber(port:sub(2))
+        if number < 1 or number > 65535 then return nil end
+    end
+    host = (host or authority):lower()
+    if host:match("^%[[%x:]+%]$") then
+        local ip = host:sub(2, -2)
+        local _, compressed = ip:gsub("::", "")
+        if compressed > 1 or ip:find(":::") or ip:match("^:[^:]") or ip:match("[^:]:$") then return nil end
+        local groups = 0
+        for group in ip:gmatch("[^:]+") do
+            if #group > 4 then return nil end
+            groups += 1
+        end
+        if compressed == 0 and groups ~= 8 or compressed == 1 and groups >= 8 then return nil end
+    else
+        if #host > 253 or host:find("^%.") or host:find("%.$") or host:find("..", 1, true) then
+            return nil
+        end
+        for label in host:gmatch("[^.]+") do
+            if #label > 63 or not label:match("^[%w%-]+$") or label:find("^%-") or label:find("%-$") then
+                return nil
+            end
+        end
+        if host:match("^[%d.]+$") then
+            if not host:match("^%d+%.%d+%.%d+%.%d+$") then return nil end
+            for octet in host:gmatch("%d+") do
+                if tonumber(octet) > 255 or octet:match("^0%d") then return nil end
+            end
+        elseif not scheme and not (host:match("%.%a%a+$") or host:match("%.xn%-%-[%w%-]+$")) then
+            return nil
+        end
+    end
+
+    local display = host .. (port or "") .. (path == "/" and "" or path)
+    return {
+        host = host,
+        display = display,
+        url = scheme and text or "https://" .. text,
+        key = (scheme or "https") .. "://" .. display,
+    }
+end
+
+-- The favicon service returns 16px artwork or the parent company's logo
+-- for these defaults. Only use fixed publisher URLs, never a typed address.
+local publisherIcons = {
+    ["github.com"] = "https://github.githubassets.com/images/modules/logos_page/GitHub-Mark.png",
+    ["codeberg.org"] = "https://codeberg.org/assets/img/logo.png",
+    ["mail.google.com"] = "https://www.gstatic.com/images/branding/product/2x/gmail_2020q4_96dp.png",
+}
+
+local pending = {}
+local current
+local imageTool
+
+local function fetchIcon(host, directory, path)
+    if not noctalia.mkdirAll(directory) then return end
+    pending[host] = true
+    local function finish(ok)
+        pending[host] = nil
+        local rows = current.icons[host]
+        if ok and rows then
+            for _, row in ipairs(rows) do
+                row.icon = path
+            end
+            launcher.setResults(current.query, current.rows)
+        end
+    end
+
+    -- The launcher only accepts an icon path. Normalize once at cache fill,
+    -- never on a keystroke. Without ImageMagick retain the original PNG.
+    if imageTool == nil then
+        imageTool = noctalia.commandExists("magick") and "magick"
+            or noctalia.commandExists("convert") and "convert" or false
+    end
+    local raw = imageTool and path .. ".download" or path
+    local function downloaded(ok)
+        if not ok or not imageTool then
+            finish(ok)
+            return
+        end
+        local command = imageTool .. " " .. shellQuote("png:" .. raw)
+            .. " -trim +repage -resize 112x112 -background none -gravity center -extent 128x128"
+            .. " \\( -size 128x128 xc:none -fill white -draw 'roundrectangle 8,8 119,119 20,20' \\)"
+            .. " -compose DstIn -composite " .. shellQuote("png:" .. path)
+        local queued = noctalia.runAsync(command, function(result)
+            if result.exitCode == 0 and not result.timedOut then
+                noctalia.removeFile(raw)
+                finish(true)
+            else
+                finish(noctalia.renameFile(raw, path))
+            end
+        end)
+        if not queued then finish(noctalia.renameFile(raw, path)) end
+    end
+    local function standardIcon()
+        local url = "https://www.google.com/s2/favicons?sz=128&domain=" .. noctalia.string.urlEncode(host)
+        if not noctalia.download(url, raw, downloaded) then finish(false) end
+    end
+    local url = publisherIcons[host]
+    if not url or not noctalia.download(url, raw, function(ok)
+        if ok then downloaded(true) else standardIcon() end
+    end) then
+        standardIcon()
+    end
+end
+
+local function loadIcons()
+    local directory = noctalia.pluginDir() .. "/cache/favicons"
+    for host, rows in pairs(current.icons) do
+        if not pending[host] then
+            local path = directory .. "/" .. host .. ".png"
+            if noctalia.fileExists(path) then
+                for _, row in ipairs(rows) do
+                    row.icon = path
+                end
+            else
+                fetchIcon(host, directory, path)
             end
         end
     end
-    return links
 end
 
-local function domainFor(url)
-    local domain = url:match("^https?://([^/]+)")
-    return domain and domain:gsub("^.*@", "") or nil
-end
-
-local function iconPath(domain)
-    local cacheDir = noctalia.pluginDir() .. "/cache"
-    local safeDomain = domain:gsub("[^%w%.%-]", "_")
-    return cacheDir .. "/" .. safeDomain .. ".png", cacheDir
-end
-
-local function loadIcon(domain, query, refresh)
-    local path, cacheDir = iconPath(domain)
-    if noctalia.fileExists(path) then
-        return path
+local function addRow(row, host)
+    table.insert(current.rows, row)
+    if host and host:match("%.%a[%w%-]*$") then
+        local icons = current.icons
+        icons[host] = icons[host] or {}
+        table.insert(icons[host], row)
     end
+end
 
-    noctalia.mkdirAll(cacheDir)
-    local url = "https://www.google.com/s2/favicons?sz=64&domain=" .. noctalia.string.urlEncode(domain)
-    noctalia.download(url, path, function(ok)
-        if ok then
-            refresh(query)
-        end
-    end)
+local function matchScore(needle, name, display)
+    if needle == "" then return 0 end
+    name, display = name:lower(), display:lower()
+    if name == needle or display == needle then return 1024 end
+    if name:sub(1, #needle) == needle or display:sub(1, #needle) == needle then
+        return math.min(#needle, 1023)
+    end
+    local fuzzy = noctalia.fuzzyScore(needle, name)
+    if fuzzy then return 0, fuzzy end
     return nil
 end
 
-local function websiteResults(text, query, refresh)
-    local links = loadLinks()
-    local usage = loadUsage()
-    local configOrder = {}
-    for i, link in ipairs(links) do
-        configOrder[link.url] = i
-    end
-    -- Most recently used first; never-used entries keep their configured order.
-    table.sort(links, function(a, b)
-        local ua, ub = usage[a.url] or 0, usage[b.url] or 0
-        if ua ~= ub then
-            return ua > ub
-        end
-        return configOrder[a.url] < configOrder[b.url]
-    end)
-
-    local results = {}
-    for _, link in ipairs(links) do
-        local domain = domainFor(link.url)
-        local icon = domain and loadIcon(domain, query, refresh) or nil
-        local score = text == "" and 0 or noctalia.fuzzyScore(text, link.name)
-        if score ~= nil then
-            table.insert(results, {
-                id = "open:" .. link.url,
-                title = link.name,
-                subtitle = link.url,
-                glyph = icon and nil or "world",
-                icon = icon,
-                score = score,
-            })
-        end
-    end
-    return results
-end
-
-local function makeResults(query)
+function onQuery(query)
     local text = trim(query)
-    local function refresh(activeQuery)
-        launcher.setResults(activeQuery, makeResults(activeQuery))
+    local needle = text:lower()
+    local direct = address(text)
+    local usage = loadUsage()
+    current = { query = query, rows = {}, icons = {} }
+
+    for index, line in ipairs(noctalia.getConfig("links") or {}) do
+        local name, url = line:match("^([^|]+)|(.+)$")
+        if name then
+            name, url = trim(name), trim(url)
+            local site = url:match("^%a+://") and address(url)
+            if name ~= "" and site then
+                local score, fuzzy = matchScore(needle, name, site.display)
+                if direct and site.key == direct.key then
+                    score = 1025
+                    direct = nil
+                end
+                if score then
+                    addRow({
+                        id = "open:" .. url,
+                        title = name,
+                        subtitle = site.display,
+                        glyph = "world",
+                        score = score,
+                        fuzzy = fuzzy or 0,
+                        used = usage[url] or 0,
+                        order = index,
+                    }, site.host)
+                end
+            end
+        end
     end
 
-    local results = websiteResults(text, query, refresh)
-    if text ~= "" then
-        local icon = loadIcon("www.google.com", query, refresh)
-        table.insert(results, 1, {
-            id = "search:" .. text,
-            title = "Search Google",
-            subtitle = text,
-            glyph = icon and nil or "world-search",
-            icon = icon,
-            score = 2048,
+    if direct then
+        addRow({
+            id = "direct:" .. direct.url,
+            title = noctalia.tr("launcher.open", { address = direct.display }),
+            glyph = "world",
+            score = 1025,
         })
     end
-    return results
-end
+    if text ~= "" then
+        addRow({
+            id = "search:" .. text,
+            title = noctalia.tr("launcher.search", { query = text:gsub("%s+", " ") }),
+            glyph = "world-search",
+            score = 0.5,
+        }, "www.google.com")
+    end
 
-function onQuery(query)
-    launcher.setResults(query, makeResults(query))
+    table.sort(current.rows, function(a, b)
+        if a.score ~= b.score then return a.score > b.score end
+        if a.fuzzy ~= b.fuzzy then return a.fuzzy > b.fuzzy end
+        if a.used ~= b.used then return a.used > b.used end
+        return a.order < b.order
+    end)
+    loadIcons()
+    launcher.setResults(query, current.rows)
 end
 
 function onActivate(id)
-    local url = id:match("^open:(https?://.+)$")
-    if url ~= nil then
-        recordUse(url)
-        noctalia.runAsync("xdg-open " .. shellQuote(url) .. " >/dev/null 2>&1")
+    local kind, value = id:match("^(%a+):(.+)$")
+    local url
+    if kind == "search" then
+        url = "https://www.google.com/search?q=" .. noctalia.string.urlEncode(value)
+    elseif (kind == "open" or kind == "direct") and value:match("^%a+://") and address(value) then
+        url = value
+        if kind == "open" then recordUse(url) end
+    else
         return
     end
-
-    local query = id:match("^search:(.*)$")
-    if query == nil or query == "" then
-        return
-    end
-    local command = "xdg-open \"$(python3 -c 'import sys, urllib.parse; print(\"https://www.google.com/search?q=\" + urllib.parse.quote_plus(sys.argv[1]))' "
-        .. shellQuote(query)
-        .. ")\" >/dev/null 2>&1"
-    noctalia.runAsync(command)
+    noctalia.runAsync("xdg-open " .. shellQuote(url) .. " >/dev/null 2>&1")
 end

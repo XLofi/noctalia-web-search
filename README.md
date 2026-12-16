@@ -1,6 +1,13 @@
 # Web Search
 
-Open a configurable set of websites or search Google directly from the Noctalia launcher. Frequently opened configured sites are promoted automatically.
+Open a bookmark, type a web address, or search Google directly from the Noctalia launcher.
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="screenshot-light.png">
+  <img src="screenshot.png" width="560" alt="Favorite websites in the Noctalia launcher">
+</picture>
+
+[Dark theme](screenshot.png) · [Light theme](screenshot-light.png) · [Watch a bookmark search](demo.gif)
 
 ## Plugin
 
@@ -12,25 +19,30 @@ Open a configurable set of websites or search Google directly from the Noctalia 
 
 ## Requirements
 
-Install these commands on `PATH`:
-
-- `python3` — URL-encodes Google search queries.
-- `xdg-open` — opens selected websites and searches in the system's default browser.
+Install `xdg-open` on `PATH` to open links in the default browser. ImageMagick (`magick` or `convert`) is optional and enables automatic favicon trimming and padding.
 
 ## Usage
 
-Open the Noctalia launcher and type `/web` to browse the configured websites. Type text after `/web` to filter those sites and add a **Search Google** result. Activating a website opens its configured URL in the default browser; activating **Search Google** opens a Google search for the entered text.
+| Type | First result |
+| --- | --- |
+| `/web` | Most recently opened bookmark, or the first configured site |
+| `/web github` | GitHub |
+| `/web git` | GitHub or GitLab, most recently opened first |
+| `/web github actions tutorial` | Search Google for “github actions tutorial” |
+| `/web example.com` | Open example.com over HTTPS |
 
-Configured sites are ordered by most recent activation. Sites that have never been opened retain the order in **Websites** settings.
+Exact bookmark matches rank above prefixes. Both appear before Google; weaker fuzzy matches follow it. Ties use the most recent activation, then the order in **Websites**. Select a result to open it in your default browser.
+
+Enter a domain with an optional path, or a full `http://` or `https://` URL. A matching bookmark replaces the separate open action. Other schemes, embedded credentials and addresses containing whitespace are not opened directly.
 
 ## Settings
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `links` | `string_list` | `GitHub|https://github.com`, `GitLab|https://gitlab.com`, `Codeberg|https://codeberg.org`, `Reddit|https://reddit.com`, `YouTube|https://youtube.com`, `Gmail|https://mail.google.com` | Websites displayed by `/web`. Each entry must be `Name|https://example.com`; entries without a non-empty name or an `http://`/`https://` URL are ignored. |
+| `links` | `string_list` | GitHub, GitLab, Codeberg, Reddit, YouTube, Gmail | Websites displayed by `/web`. Use `Name\|https://example.com` with a non-empty name and a valid HTTP(S) URL. |
 
 ## Notes
 
-- The plugin fetches missing 64px favicons over HTTPS from `https://www.google.com/s2/favicons` for every valid configured website domain whenever launcher results refresh, even if that site does not match the current filter; it also fetches `www.google.com` when a non-empty search is entered. Favicon PNGs are cached in the plugin's `cache/` directory and are reused while present.
+- Matching bookmarks use cached icons from `cache/favicons/`. For GitHub, Codeberg, and Gmail the plugin first requests high-resolution artwork from `github.githubassets.com`, `codeberg.org`, and `www.gstatic.com`, respectively. Other domains, the Google action, and failed publisher requests use Google's favicon service. Only bookmark domains are sent, never typed addresses, paths, or search terms. With ImageMagick, each icon fits inside a 112px square centered on a transparent 128px canvas.
 - Each activated configured website updates `cache/mru.txt`. It is a local last-use ledger containing one `used <sequence>|<url>` line for each opened configured URL; higher sequence numbers are more recent.
-- Website activation asynchronously runs `xdg-open '<configured URL>' >/dev/null 2>&1`. Google search activation asynchronously runs `python3` to percent-encode the entered query, then opens the resulting `https://www.google.com/search?q=...` URL with `xdg-open`; both command outputs are discarded.
+- Only bookmark activations update the ledger. Google searches use Noctalia's URL encoder and open `https://www.google.com/search?q=...` through `xdg-open`.

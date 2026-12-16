@@ -7,7 +7,7 @@ license = "MIT"
 icon = "world"
 description = "Open favourite websites or search Google from the Noctalia launcher."
 tags = ["launcher", "network", "utility"]
-dependencies = ["python3", "xdg-open"]
+dependencies = ["xdg-open"]
 
 [[launcher_provider]]
 id = "search"
